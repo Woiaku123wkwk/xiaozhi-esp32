@@ -18,9 +18,127 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Matikan contoh lampu di GPIO 18
+      - name: Perbaiki kode Olie
+        shell: bash
         run: |
-          sed -i 's|^\( *\)static LampController lamp(LAMP_GPIO);|\1// lampu dimatikan, GPIO 18 untuk servo|' main/boards/bread-compact-wifi/compact_wifi_board.cc
+          cat > /tmp/perbaiki.py <<'PY'
+          import re
+          def rep(f,a,b,c=1):
+              s=open(f).read(); assert a in s,(f,a); open(f,'w').write(s.replace(a,b,c))
+          def sub(f,a,b,pat):
+              s=open(f).read(); s,n=re.subn(pat,lambda m:b,s,flags=re.S); assert n==1,(f,a,n); open(f,'w').write(s)
+          e='main/pet_eyes.cc'
+          rep(e,'#include "driver/i2c.h"','#include "driver/i2c_master.h"')
+          rep(e,'#define I2C_MASTER_NUM       I2C_NUM_0\n','')
+          rep(e,'static const char *TAG = "pet_eyes";','static const char *TAG = "pet_eyes";\nstatic i2c_master_dev_handle_t oled_dev = NULL;')
+          rep(e,'i2c_master_write_to_device(I2C_MASTER_NUM, OLED_ADDR, buf, sizeof(buf), pdMS_TO_TICKS(100))','i2c_master_transmit(oled_dev, buf, sizeof(buf), 100)')
+          rep(e,'i2c_master_write_to_device(I2C_MASTER_NUM, OLED_ADDR, buf, chunk + 1, pdMS_TO_TICKS(100));','i2c_master_transmit(oled_dev, buf, chunk + 1, 100);')
+          sub(e,'init','static void ssd1306_init() {\n    const uint8_t init_cmds[]',r'static void ssd1306_init\(\) \{.*?const uint8_t init_cmds\[\]')
+          sub(e,'start','''extern "C" void start_pet_eyes(i2c_master_bus_handle_t bus) {
+              i2c_device_config_t cfg = {};
+              cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+              cfg.device_address = OLED_ADDR;
+              cfg.scl_speed_hz = I2C_MASTER_FREQ_HZ;
+              ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &cfg, &oled_dev));
+              xTaskCreate(pet_eyes_task, "pet_eyes_task", 4096, NULL, 4, NULL);
+          }''',r'extern "C" void start_pet_eyes\(void\) \{.*?\n\}')
+
+          b='main/boards/bread-compact-wifi/compact_wifi_board.cc'
+          rep(b,'#define TAG "CompactWifiBoard"','#define TAG "CompactWifiBoard"\n\nextern "C" void start_pet_eyes(i2c_master_bus_handle_t bus);')
+          rep(b,'        InitializeSsd1306Display();\n        InitializeButtons','        // Layar dipakai khusus untuk mata Olie\n        display_ = new NoDisplay();\n        start_pet_eyes(display_i2c_bus_);\n        InitializeButtons')
+          sub(b,'ssd','',r'    void InitializeSsd1306Display\(\) \{.*?(?=    void InitializeButtons)')
+          rep(b,'        static LampController lamp(LAMP_GPIO);\n','        // GPIO 18 dipakai servo, lampu contoh dimatikan\n')
+
+          m='main/main.cc'
+          rep(m,'extern "C" void start_pet_eyes(void);\n','')
+          rep(m,'    pet_wake_init();\n','')
+          rep(m,'extern "C" void pet_wake_init(void);\n','')
+          rep(m,'    start_pet_behavior();\n    start_pet_eyes();\n','')
+          rep(m,'    app.Initialize();\n','    app.Initialize();\n    start_pet_behavior();\n')
+          rep(m,'    // Jalankan fitur Olie\n','')
+
+          s=open('main/pet_sound.cc').read()
+          i=s.index('extern "C" void sfx_tap')
+          head='''#include "freertos/FreeRTOS.h"
+          #include <math.h>
+          #include <stdint.h>
+          #include <vector>
+          #include "application.h"
+          #include "board.h"
+          #include "audio/audio_codec.h"
+
+          static void play_tone(float freq_hz, int duration_ms, float volume = 0.25f) {
+              // Jangan menimpa suara AI
+              if (Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking) return;
+              auto codec = Board::GetInstance().GetAudioCodec();
+              int rate = codec->output_sample_rate();
+              int total = (rate * duration_ms) / 1000;
+
+              for (int i = 0; i < total; i += 1024) {
+                  int chunk = (total - i < 1024) ? (total - i) : 1024;
+                  std::vector<int16_t> buf(chunk);
+                  for (int j = 0; j < chunk; j++) {
+                      float t = (float)(i + j) / rate;
+                      buf[j] = (int16_t)(sinf(2.0f * (float)M_PI * freq_hz * t) * 32767.0f * volume);
+                  }
+                  codec->EnableOutput(true);
+                  codec->OutputData(buf);
+              }
+          }
+
+          '''
+          open('main/pet_sound.cc','w').write(head+s[i:])
+
+          p='main/pet_behavior.cc'
+          rep(p,'#include "nvs.h"\n','#include "nvs.h"\n#include "application.h"\n')
+          rep(p,'static int clamp_stat','''static volatile bool close_chat_requested = false;
+
+          // Mulai atau tutup percakapan XiaoZhi
+          static void start_chat(void) {
+              close_chat_requested = false;
+              auto& app = Application::GetInstance();
+              if (app.GetDeviceState() == kDeviceStateIdle) app.ToggleChatState();
+          }
+
+          static void stop_chat(void) {
+              auto& app = Application::GetInstance();
+              DeviceState s = app.GetDeviceState();
+              if (s == kDeviceStateListening) {
+                  app.ToggleChatState();
+              } else if (s == kDeviceStateSpeaking) {
+                  close_chat_requested = true;   // ditutup setelah kembali mendengar
+                  app.ToggleChatState();
+              }
+          }
+
+          static int clamp_stat''')
+          # transisi mode lewat ketuk 4x
+          rep(p,'                        sfx_enter_ai();\n                        pulse_vibrate(100, 80, 2);\n                    } else {\n                        return_to_default_mode','                        sfx_enter_ai();\n                        pulse_vibrate(100, 80, 2);\n                        start_chat();\n                    } else {\n                        return_to_default_mode')
+          rep(p,'    current_mode = MODE_IDLE_PET;\n    update_alert_state();\n','    current_mode = MODE_IDLE_PET;\n    stop_chat();\n    update_alert_state();\n')
+          rep(p,'extern "C" bool is_xiaozhi_mode_active','''extern "C" void pet_on_device_state(int state) {
+              // Percakapan baru (wake word / tombol BOOT) juga masuk mode AI
+              if (state == kDeviceStateConnecting) {
+                  close_chat_requested = false;
+                  current_mode = MODE_XIAOZHI_AI;
+                  current_eye = EYE_LISTENING;
+                  show_status_hud_until = 0;
+              }
+              set_robot_ai_speaking(state == kDeviceStateSpeaking);
+              if (state == kDeviceStateListening && close_chat_requested) {
+                  close_chat_requested = false;
+                  Application::GetInstance().ToggleChatState();
+              }
+          }
+
+          extern "C" bool is_xiaozhi_mode_active''')
+
+          a='main/application.cc'
+          rep(a,'void Application::HandleStateChangedEvent() {\n    DeviceState new_state = state_machine_.GetState();\n','void Application::HandleStateChangedEvent() {\n    DeviceState new_state = state_machine_.GetState();\n    pet_on_device_state((int)new_state);\n')
+          rep(a,'void Application::HandleStateChangedEvent() {','extern "C" void pet_on_device_state(int state);\n\nvoid Application::HandleStateChangedEvent() {')
+          c='main/CMakeLists.txt'
+          rep(c,'            "pet_wake.cc"\n','')
+          PY
+          python3 /tmp/perbaiki.py
 
       - name: Build firmware
         shell: bash
