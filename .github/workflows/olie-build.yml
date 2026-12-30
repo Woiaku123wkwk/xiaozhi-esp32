@@ -9,7 +9,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container:
-      image: espressif/idf:v5.5
+      image: espressif/idf:release-v6.0
     env:
       IDF_TARGET: esp32s3
     steps:
@@ -19,7 +19,6 @@ jobs:
       - name: Set target & Build firmware
         run: |
           . /opt/esp/idf/export.sh
-          sed -i 's/raise MissingKconfigError(key)/return False/g' /opt/esp/python_env/idf5.5_py3.12_env/lib/python3.12/site-packages/idf_component_tools/manifest/if_parser.py
           idf.py set-target esp32s3
           idf.py build
 
