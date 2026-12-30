@@ -19,7 +19,7 @@ jobs:
       - name: Set target & Build firmware
         run: |
           . /opt/esp/idf/export.sh
-          grep -rl "LV_USE_FREETYPE" . --include="idf_component.yml" | xargs -r sed -i '/LV_USE_FREETYPE/d'
+          sed -i 's/raise MissingKconfigError(key)/return False/g' /opt/esp/python_env/idf5.5_py3.12_env/lib/python3.12/site-packages/idf_component_tools/manifest/if_parser.py
           idf.py set-target esp32s3
           idf.py build
 
