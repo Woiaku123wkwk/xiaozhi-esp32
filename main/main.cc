@@ -9,6 +9,10 @@
 
 #include "application.h"
 
+extern "C" void pet_wake_init(void);
+extern "C" void start_pet_behavior(void);
+extern "C" void start_pet_eyes(void);
+
 #define TAG "main"
 
 extern "C" void app_main(void)
@@ -22,8 +26,13 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
+    // Jalankan fitur Olie
+    pet_wake_init();
+    start_pet_behavior();
+    start_pet_eyes();
+
     // Initialize and run the application
     auto& app = Application::GetInstance();
     app.Initialize();
-    app.Run();  // This function runs the main event loop and never returns
+    app.Run(); // This function runs the main event loop and never returns
 }
