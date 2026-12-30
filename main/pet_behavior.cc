@@ -8,7 +8,8 @@
 
 #define TOUCH_PIN              GPIO_NUM_14
 #define SERVO_HAND_PIN         GPIO_NUM_17
-#define VIBRATE_PIN            GPIO_NUM_18
+#define SERVO_BASE_PIN         GPIO_NUM_18
+#define VIBRATE_PIN            GPIO_NUM_21
 #define XIAOZHI_TIMEOUT_MS     (10 * 60 * 1000)
 
 static const char *TAG = "PET_XIAOZHI";
@@ -145,6 +146,16 @@ static void init_hardware_pwm(void) {
         .hpoint         = 0
     };
     ledc_channel_config(&servo_hand_cfg);
+
+    ledc_channel_config_t servo_base_cfg = {
+        .gpio_num       = SERVO_BASE_PIN,
+        .speed_mode     = LEDC_LOW_SPEED_MODE,
+        .channel        = LEDC_CHANNEL_1,
+        .timer_sel      = LEDC_TIMER_0,
+        .duty           = angle_to_duty(90),
+        .hpoint         = 0
+    };
+    ledc_channel_config(&servo_base_cfg);
 }
 
 static void return_to_default_mode(const char *reason) {
@@ -152,6 +163,7 @@ static void return_to_default_mode(const char *reason) {
     current_eye = EYE_NORMAL;
     is_ai_speaking = false;
     set_servo_angle(LEDC_CHANNEL_0, 90);
+    set_servo_angle(LEDC_CHANNEL_1, 90);
     ESP_LOGI(TAG, ">>> KEMBALI KE MODE DEFAULT (%s) <<<", reason);
     sfx_exit_ai();
     pulse_vibrate(250, 0, 1);
@@ -160,6 +172,9 @@ static void return_to_default_mode(const char *reason) {
 static void action_wake_stretch(void) {
     current_eye = EYE_HAPPY;
     move_servo_smooth(LEDC_CHANNEL_0, 90, 50, 15);
+    move_servo_smooth(LEDC_CHANNEL_1, 90, 75, 15);
+    move_servo_smooth(LEDC_CHANNEL_1, 75, 105, 15);
+    move_servo_smooth(LEDC_CHANNEL_1, 105, 90, 15);
     move_servo_smooth(LEDC_CHANNEL_0, 50, 90, 15);
     current_eye = EYE_NORMAL;
 }
@@ -167,9 +182,12 @@ static void action_wake_stretch(void) {
 static void action_look_around(void) {
     current_eye = EYE_LOOK_LEFT;
     sfx_curious();
+    move_servo_smooth(LEDC_CHANNEL_1, 90, 68, 20);
     vTaskDelay(pdMS_TO_TICKS(450));
     current_eye = EYE_LOOK_RIGHT;
+    move_servo_smooth(LEDC_CHANNEL_1, 68, 112, 20);
     vTaskDelay(pdMS_TO_TICKS(450));
+    move_servo_smooth(LEDC_CHANNEL_1, 112, 90, 20);
     current_eye = EYE_NORMAL;
 }
 
@@ -188,11 +206,14 @@ static void action_happy_wiggle(void) {
     sfx_purr();
     for (int i = 0; i < 2; i++) {
         set_servo_angle(LEDC_CHANNEL_0, 70);
+        set_servo_angle(LEDC_CHANNEL_1, 75);
         vTaskDelay(pdMS_TO_TICKS(200));
         set_servo_angle(LEDC_CHANNEL_0, 110);
+        set_servo_angle(LEDC_CHANNEL_1, 105);
         vTaskDelay(pdMS_TO_TICKS(200));
     }
     set_servo_angle(LEDC_CHANNEL_0, 90);
+    set_servo_angle(LEDC_CHANNEL_1, 90);
     current_eye = EYE_NORMAL;
 }
 
@@ -263,11 +284,14 @@ static void pet_behavior_task(void *pvParameters) {
                         gpio_set_level(VIBRATE_PIN, 1);
                         for (int i = 0; i < 4; i++) {
                             set_servo_angle(LEDC_CHANNEL_0, 40);
+                            set_servo_angle(LEDC_CHANNEL_1, 60);
                             vTaskDelay(pdMS_TO_TICKS(220));
                             set_servo_angle(LEDC_CHANNEL_0, 140);
+                            set_servo_angle(LEDC_CHANNEL_1, 120);
                             vTaskDelay(pdMS_TO_TICKS(220));
                         }
                         set_servo_angle(LEDC_CHANNEL_0, 90);
+                        set_servo_angle(LEDC_CHANNEL_1, 90);
                         gpio_set_level(VIBRATE_PIN, 0);
                         pet_angry_count = 0;
                         current_eye = EYE_NORMAL;
@@ -309,14 +333,15 @@ static void pet_behavior_task(void *pvParameters) {
             if (is_ai_speaking) {
                 last_xiaozhi_activity_time = now;
                 talk_step = (talk_step + 1) % 4;
-                if (talk_step == 0) set_servo_angle(LEDC_CHANNEL_0, 65);
-                else if (talk_step == 1) set_servo_angle(LEDC_CHANNEL_0, 110);
-                else if (talk_step == 2) set_servo_angle(LEDC_CHANNEL_0, 75);
-                else set_servo_angle(LEDC_CHANNEL_0, 100);
+                if (talk_step == 0) { set_servo_angle(LEDC_CHANNEL_0, 65);  set_servo_angle(LEDC_CHANNEL_1, 78); }
+                else if (talk_step == 1) { set_servo_angle(LEDC_CHANNEL_0, 110); set_servo_angle(LEDC_CHANNEL_1, 102); }
+                else if (talk_step == 2) { set_servo_angle(LEDC_CHANNEL_0, 75);  set_servo_angle(LEDC_CHANNEL_1, 85); }
+                else { set_servo_angle(LEDC_CHANNEL_0, 100); set_servo_angle(LEDC_CHANNEL_1, 95); }
                 vTaskDelay(pdMS_TO_TICKS(280));
                 continue;
             } else {
                 set_servo_angle(LEDC_CHANNEL_0, 90);
+                set_servo_angle(LEDC_CHANNEL_1, 90);
             }
         }
         vTaskDelay(pdMS_TO_TICKS(40));
