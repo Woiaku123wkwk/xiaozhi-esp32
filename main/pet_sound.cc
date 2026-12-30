@@ -70,3 +70,38 @@ extern "C" void sfx_curious(void) {
     vTaskDelay(pdMS_TO_TICKS(40));
     play_tone(620.0f, 90, 0.18f);
 }
+
+extern "C" void sfx_eat(void) {
+    for (int i = 0; i < 3; i++) {
+        play_tone(320.0f, 55, 0.22f);
+        play_tone(480.0f, 65, 0.24f);
+        vTaskDelay(pdMS_TO_TICKS(45));
+    }
+}
+
+extern "C" void sfx_hungry(void) {
+    play_tone(520.0f, 90, 0.22f);
+    vTaskDelay(pdMS_TO_TICKS(30));
+    play_tone(360.0f, 150, 0.20f);
+}
+
+extern "C" void sfx_clean(void) {
+    play_tone(520.0f, 60, 0.20f);
+    play_tone(680.0f, 60, 0.20f);
+    play_tone(880.0f, 80, 0.22f);
+    play_tone(1040.0f, 100, 0.22f);
+}
+
+extern "C" void sfx_play(void) {
+    play_tone(587.0f, 70, 0.24f);
+    play_tone(740.0f, 70, 0.24f);
+    play_tone(880.0f, 90, 0.26f);
+    play_tone(740.0f, 60, 0.22f);
+    play_tone(988.0f, 120, 0.26f);
+}
+
+extern "C" void sfx_refuse(void) {
+    play_tone(300.0f, 80, 0.22f);
+    vTaskDelay(pdMS_TO_TICKS(30));
+    play_tone(240.0f, 110, 0.22f);
+}
