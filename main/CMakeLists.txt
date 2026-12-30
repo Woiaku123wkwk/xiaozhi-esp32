@@ -41,8 +41,13 @@ set(SOURCES "audio/audio_codec.cc"
             "boards/common/portal_settings.cc"
             "settings.cc"
             "device_state_machine.cc"
-            "assets.cc"
+                        "assets.cc"
             "main.cc"
+            "pet_wake.cc"
+            "pet_sound.cc"
+            "pet_behavior.cc"
+            "pet_eyes.cc"
+            
             )
 
 set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols")
