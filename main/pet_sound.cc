@@ -9,6 +9,10 @@ static const char *TAG = "PET_SOUND";
 i2s_chan_handle_t tx_handle = NULL;
 static const int SAMPLE_RATE = 16000;
 
+extern "C" void pet_sound_set_handle(i2s_chan_handle_t handle) {
+    tx_handle = handle;
+}
+
 static void play_tone(float freq_hz, int duration_ms, float volume = 0.25f) {
     if (tx_handle == NULL) return;
     int total_samples = (SAMPLE_RATE * duration_ms) / 1000;
