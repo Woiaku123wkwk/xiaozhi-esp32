@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 static const char *TAG = "PET_SOUND";
-extern i2s_chan_handle_t tx_handle; // Sesuaikan dengan nama handle I2S TX di board Xiaozhi jika berbeda
+i2s_chan_handle_t tx_handle = NULL;
 static const int SAMPLE_RATE = 16000;
 
 static void play_tone(float freq_hz, int duration_ms, float volume = 0.25f) {
