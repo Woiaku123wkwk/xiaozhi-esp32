@@ -14,21 +14,20 @@
 
 static const char *TAG = "pet_eyes";
 
-enum EyeState {
+extern "C" int get_robot_eye_state(void);
+
+enum EyeExpression {
     EYE_NORMAL,
+    EYE_BLINK,
     EYE_HAPPY,
     EYE_ANGRY,
-    EYE_CURIOUS,
-    EYE_BLINK
+    EYE_SLEEPY,
+    EYE_SURPRISED,
+    EYE_LOOK_LEFT,
+    EYE_LOOK_RIGHT,
+    EYE_LISTENING,
+    EYE_SPEAKING
 };
-
-static EyeState current_eye_state = EYE_NORMAL;
-
-extern "C" void set_eye_state(int state) {
-    if (state >= EYE_NORMAL && state <= EYE_BLINK) {
-        current_eye_state = (EyeState)state;
-    }
-}
 
 static esp_err_t oled_cmd(uint8_t cmd) {
     uint8_t buf[2] = {0x00, cmd};
@@ -66,10 +65,10 @@ static void ssd1306_init() {
     for (size_t i = 0; i < sizeof(init_cmds); i++) {
         oled_cmd(init_cmds[i]);
     }
-    ESP_LOGI(TAG, "SSD1306 OLED initialized");
+    ESP_LOGI(TAG, "SSD1306 OLED initialized on SDA=41, SCL=42");
 }
 
-static void draw_eyes(EyeState state) {
+static void draw_eyes(EyeExpression state, int tick) {
     uint8_t buffer[1024];
     memset(buffer, 0, sizeof(buffer));
 
@@ -88,22 +87,41 @@ static void draw_eyes(EyeState state) {
             fill_rect(28, 20, 24, 24);
             fill_rect(76, 20, 24, 24);
             break;
+        case EYE_BLINK:
+        case EYE_SLEEPY:
+            fill_rect(28, 30, 24, 4);
+            fill_rect(76, 30, 24, 4);
+            break;
         case EYE_HAPPY:
             fill_rect(28, 24, 24, 8);
             fill_rect(76, 24, 24, 8);
             break;
         case EYE_ANGRY:
-            fill_rect(28, 22, 24, 16);
-            fill_rect(76, 22, 24, 16);
+            fill_rect(28, 22, 24, 14);
+            fill_rect(76, 22, 24, 14);
             break;
-        case EYE_CURIOUS:
-            fill_rect(28, 16, 20, 28);
-            fill_rect(76, 24, 28, 20);
+        case EYE_SURPRISED:
+            fill_rect(26, 16, 28, 32);
+            fill_rect(74, 16, 28, 32);
             break;
-        case EYE_BLINK:
-            fill_rect(28, 30, 24, 4);
-            fill_rect(76, 30, 24, 4);
+        case EYE_LOOK_LEFT:
+            fill_rect(18, 20, 24, 24);
+            fill_rect(66, 20, 24, 24);
             break;
+        case EYE_LOOK_RIGHT:
+            fill_rect(38, 20, 24, 24);
+            fill_rect(86, 20, 24, 24);
+            break;
+        case EYE_LISTENING:
+            fill_rect(28, 18, 24, 28);
+            fill_rect(76, 18, 24, 28);
+            break;
+        case EYE_SPEAKING: {
+            int h = (tick % 2 == 0) ? 26 : 14;
+            fill_rect(28, 32 - h / 2, 24, h);
+            fill_rect(76, 32 - h / 2, 24, h);
+            break;
+        }
     }
 
     oled_cmd(0x21); oled_cmd(0); oled_cmd(127);
@@ -115,13 +133,10 @@ static void pet_eyes_task(void *arg) {
     ssd1306_init();
     int tick = 0;
     while (1) {
-        if (current_eye_state == EYE_NORMAL && (tick % 15 == 0)) {
-            draw_eyes(EYE_BLINK);
-            vTaskDelay(pdMS_TO_TICKS(150));
-        }
-        draw_eyes(current_eye_state);
+        EyeExpression state = (EyeExpression)get_robot_eye_state();
+        draw_eyes(state, tick);
         tick++;
-        vTaskDelay(pdMS_TO_TICKS(200));
+        vTaskDelay(pdMS_TO_TICKS(120));
     }
 }
 
