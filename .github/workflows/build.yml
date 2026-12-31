@@ -719,6 +719,34 @@ jobs:
           PY
           python3 /tmp/lipsync.py
 
+      - name: Ketuk 1x bicara AI di Mode AI
+        shell: bash
+        run: |
+          cat > /tmp/tombol_ai.py <<'PY'
+          import re
+          p = 'main/pet_behavior.cc'
+          s = open(p).read()
+          pat = r'(action_clean\(\);\s*\n[ \t]*\}\s*\n[ \t]*last_interaction_time = esp_timer_get_time\(\) / 1000;\s*\n[ \t]*\})(\s*\n[ \t]*\})'
+          tambah = ''' else if (current_mode == MODE_XIAOZHI_AI) {
+                          if (pending_taps == 1) {
+                              close_chat_requested = false;
+                              show_status_hud_until = 0;
+                              last_xiaozhi_activity_time = now;
+                              auto& app = Application::GetInstance();
+                              if (app.GetDeviceState() == kDeviceStateIdle) {
+                                  current_eye = EYE_LISTENING;
+                              }
+                              ESP_LOGI(TAG, "Ketuk 1x di Mode AI -> ToggleChatState()");
+                              app.ToggleChatState();
+                          }
+                      }'''
+          s, n = re.subn(pat, lambda m: m.group(1) + tambah + m.group(2), s)
+          assert n == 1, f'blok pending_taps ketemu {n}x'
+          open(p, 'w').write(s)
+          print('OK: ketuk 1x Mode AI terpasang!')
+          PY
+          python3 /tmp/tombol_ai.py
+
       - name: Build firmware
         shell: bash
         run: |
