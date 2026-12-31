@@ -249,6 +249,240 @@ jobs:
           PY
           python3 /tmp/tidur.py
 
+      - name: Sinkron servo dengan suara AI
+        shell: bash
+        run: |
+          cat > /tmp/lipsync.py <<'PY'
+          import os, re
+
+          # 1. Baca level suara + gerakan servo adaptif di pet_behavior.cc
+          p = 'main/pet_behavior.cc'
+          s = open(p).read()
+
+          inc_anchor = '#include "nvs.h"\n'
+          assert inc_anchor in s, 'anchor nvs.h tidak ketemu'
+          s = s.replace(inc_anchor, inc_anchor + '#include <math.h>\n#include <stdint.h>\n#include <stddef.h>\n', 1)
+
+          var_anchor = 'static volatile int64_t last_xiaozhi_activity_time = 0;\n'
+          assert var_anchor in s, 'anchor last_xiaozhi_activity_time tidak ketemu'
+          audio_funcs = '''
+          static volatile int ai_voice_level = 0;       // 0 - 100
+          static volatile uint32_t last_audio_ms = 0;
+
+          extern "C" void pet_on_audio_samples(const int16_t *samples, size_t count) {
+              if (samples == NULL || count == 0) return;
+              if (current_mode != MODE_XIAOZHI_AI || !is_ai_speaking) return;
+              int64_t sum = 0;
+              size_t n = 0;
+              for (size_t i = 0; i < count; i += 4) {
+                  int32_t v = samples[i];
+                  sum += (v < 0) ? -v : v;
+                  n++;
+              }
+              if (n == 0) return;
+              int avg = (int)(sum / (int64_t)n);
+              // Turunkan 5500 (mis. 3500) jika gerak kurang aktif, naikkan jika terlalu heboh
+              int lvl = (avg * 100) / 5500;
+              if (lvl > 100) lvl = 100;
+              ai_voice_level = lvl;
+              last_audio_ms = (uint32_t)(esp_timer_get_time() / 1000);
+          }
+
+          extern "C" int get_ai_voice_level(void) {
+              if (current_mode != MODE_XIAOZHI_AI || !is_ai_speaking) return 0;
+              uint32_t now_u32 = (uint32_t)(esp_timer_get_time() / 1000);
+              if ((uint32_t)(now_u32 - last_audio_ms) > 150) return 0;
+              return ai_voice_level;
+          }
+          '''
+          s = s.replace(var_anchor, var_anchor + audio_funcs, 1)
+
+          spk_anchor = '    is_ai_speaking = speaking;\n'
+          assert spk_anchor in s, 'anchor set_robot_ai_speaking tidak ketemu'
+          s = s.replace(
+              spk_anchor,
+              spk_anchor + '    if (!speaking) { ai_voice_level = 0; last_audio_ms = 0; }\n',
+              1
+          )
+
+          step_anchor = '    int talk_step = 0;\n'
+          assert step_anchor in s, 'anchor talk_step tidak ketemu'
+          s = s.replace(step_anchor, '''    float smooth_voice = 0.0f;
+              float gesture_phase = 0.0f;
+              int cur_hand = 90;
+              int cur_base = 90;
+          ''', 1)
+
+          idle_anchor = '        if (current_mode == MODE_IDLE_PET) {\n            // Sistem penurunan / pemulihan statistik pet\n'
+          assert idle_anchor in s, 'anchor MODE_IDLE_PET tidak ketemu'
+          s = s.replace(
+              idle_anchor,
+              idle_anchor + '            smooth_voice = 0.0f; gesture_phase = 0.0f; cur_hand = 90; cur_base = 90;\n',
+              1
+          )
+
+          i = s.index('if (is_ai_speaking) {')
+          j = s.index('} else {', i)
+          k_pos = s.index('set_servo_angle(LEDC_CHANNEL_1, 90);', j)
+          k_end = s.index('}', k_pos) + 1
+
+          new_ai_block = '''if (is_ai_speaking) {
+                          last_xiaozhi_activity_time = now;
+                          int raw_lvl = get_ai_voice_level();
+                          if (raw_lvl < 12) raw_lvl = 0; // noise gate saat jeda pelan
+                          smooth_voice = smooth_voice * 0.55f + (float)raw_lvl * 0.45f;
+
+                          int target_hand = 90;
+                          int target_base = 90;
+                          if (smooth_voice > 4.0f) {
+                              int amp_hand = (int)(smooth_voice * 0.48f);
+                              int bounce = (int)(sinf(gesture_phase) * (amp_hand * 0.35f));
+                              target_hand = 90 - amp_hand + bounce;
+                              if (target_hand < 40) target_hand = 40;
+                              if (target_hand > 115) target_hand = 115;
+
+                              int amp_base = (int)(smooth_voice * 0.24f);
+                              target_base = 90 + (int)(sinf(gesture_phase * 0.55f) * amp_base);
+                              if (target_base < 62) target_base = 62;
+                              if (target_base > 118) target_base = 118;
+
+                              gesture_phase += 0.38f + (smooth_voice * 0.004f);
+                          } else {
+                              gesture_phase = 0.0f;
+                          }
+
+                          int dh = (target_hand > cur_hand) ? (target_hand - cur_hand) : (cur_hand - target_hand);
+                          int db = (target_base > cur_base) ? (target_base - cur_base) : (cur_base - target_base);
+                          if (dh >= 2 || (target_hand == 90 && cur_hand != 90)) {
+                              cur_hand = target_hand;
+                              set_servo_angle(LEDC_CHANNEL_0, cur_hand);
+                          }
+                          if (db >= 2 || (target_base == 90 && cur_base != 90)) {
+                              cur_base = target_base;
+                              set_servo_angle(LEDC_CHANNEL_1, cur_base);
+                          }
+
+                          vTaskDelay(pdMS_TO_TICKS(40));
+                          continue;
+                      } else {
+                          // Tidur kalau 10 detik tidak ditanya
+                          bool diam = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+                          current_eye = (diam && now - last_xiaozhi_activity_time > 10000) ? EYE_SLEEPY : EYE_LISTENING;
+                          smooth_voice = 0.0f;
+                          gesture_phase = 0.0f;
+                          if (cur_hand != 90) {
+                              int d = 90 - cur_hand;
+                              cur_hand = (d >= -6 && d <= 6) ? 90 : (cur_hand + ((d > 0) ? 6 : -6));
+                              set_servo_angle(LEDC_CHANNEL_0, cur_hand);
+                          }
+                          if (cur_base != 90) {
+                              int d = 90 - cur_base;
+                              cur_base = (d >= -6 && d <= 6) ? 90 : (cur_base + ((d > 0) ? 6 : -6));
+                              set_servo_angle(LEDC_CHANNEL_1, cur_base);
+                          }
+                      }'''
+          s = s[:i] + new_ai_block + s[k_end:]
+          open(p, 'w').write(s)
+
+          # 2. Sinkron tinggi mata EYE_SPEAKING di pet_eyes.cc
+          e = 'main/pet_eyes.cc'
+          se = open(e).read()
+          assert 'extern "C" int get_robot_eye_state(void);' in se, 'anchor pet_eyes tidak ketemu'
+          se = se.replace(
+              'extern "C" int get_robot_eye_state(void);',
+              'extern "C" int get_robot_eye_state(void);\nextern "C" int get_ai_voice_level(void);',
+              1
+          )
+          old_h = 'int h = (tick % 2 == 0) ? 18 : 10;'
+          assert old_h in se, 'baris EYE_SPEAKING tidak ketemu'
+          se = se.replace(
+              old_h,
+              'int h = 8 + (get_ai_voice_level() * 14) / 100;\n            if (h > 22) h = 22;',
+              1
+          )
+          open(e, 'w').write(se)
+
+          # 3. Pasang penyadap volume audio otomatis (4 lokasi fallback)
+          def add_decl(txt):
+              decl = '#include <stddef.h>\n#include <stdint.h>\nextern "C" void pet_on_audio_samples(const int16_t *samples, size_t count);\n'
+              lines = txt.splitlines(keepends=True)
+              in_comment = False
+              for idx, line in enumerate(lines):
+                  st = line.strip()
+                  if '/*' in st and '*/' not in st:
+                      in_comment = True
+                  if in_comment:
+                      if '*/' in st:
+                          in_comment = False
+                      continue
+                  if st.startswith('#include'):
+                      lines.insert(idx + 1, decl)
+                      return ''.join(lines)
+              return decl + txt
+
+          pat_out = re.compile(
+              r'((?:^|\n)[ \t]*(?:virtual[ \t]+)?(?:void|int|bool|size_t|esp_err_t)[ \t]+'
+              r'(?:[\w:]+::)?OutputData[ \t]*\([ \t]*(?:const[ \t]+)?std::vector<int16_t>[ \t]*&?[ \t]*(\w+)[ \t]*\)'
+              r'[ \t]*(?:const[ \t]*)?(?:override[ \t]*)?(?:noexcept[ \t]*)?\s*\{)'
+          )
+          pat_write = re.compile(
+              r'((?:^|\n)[ \t]*(?:int|void|size_t|esp_err_t)[ \t]+NoAudioCodec::Write[ \t]*\('
+              r'[ \t]*const[ \t]+int16_t[ \t]*\*[ \t]*(\w+)[ \t]*,[ \t]*(?:int|size_t)[ \t]+(\w+)[ \t]*\)\s*\{)'
+          )
+          pat_call = re.compile(
+              r'(?m)^([ \t]+)((?:[\w.>-]*->)?OutputData[ \t]*\([ \t]*([\w.>-]+)[ \t]*\)[ \t]*;)'
+          )
+
+          hooked = False
+          for af in ['main/audio/audio_codec.cc', 'main/audio/audio_codec.h', 'main/audio/codecs/no_audio_codec.cc']:
+              if not os.path.exists(af):
+                  continue
+              txt = open(af).read()
+              m = pat_out.search(txt)
+              if m:
+                  param = m.group(2)
+                  inj = f'{m.group(1)}\n    pet_on_audio_samples({param}.data(), {param}.size());'
+                  txt = txt[:m.start()] + inj + txt[m.end():]
+                  open(af, 'w').write(add_decl(txt))
+                  print('HOOK OutputData berhasil di', af)
+                  hooked = True
+                  break
+              if af.endswith('no_audio_codec.cc'):
+                  mw = pat_write.search(txt)
+                  if mw:
+                      pd, ps = mw.group(2), mw.group(3)
+                      inj = f'{mw.group(1)}\n    if ({pd} != nullptr && {ps} > 0) pet_on_audio_samples({pd}, (size_t){ps});'
+                      txt = txt[:mw.start()] + inj + txt[mw.end():]
+                      open(af, 'w').write(add_decl(txt))
+                      print('HOOK NoAudioCodec::Write berhasil di', af)
+                      hooked = True
+                      break
+
+          if not hooked and os.path.exists('main/audio/audio_service.cc'):
+              af = 'main/audio/audio_service.cc'
+              txt = open(af).read()
+              mc = pat_call.search(txt)
+              if mc:
+                  ind, call, arg = mc.group(1), mc.group(2), mc.group(3)
+                  inj = f'{ind}{{ pet_on_audio_samples({arg}.data(), {arg}.size()); {call} }}'
+                  txt = txt[:mc.start()] + inj + txt[mc.end():]
+                  open(af, 'w').write(add_decl(txt))
+                  print('HOOK call OutputData berhasil di', af)
+                  hooked = True
+
+          if not hooked:
+              print('=== DIAGNOSTIK OutputData di main/audio ===')
+              for root, _, files in os.walk('main/audio'):
+                  for fn in files:
+                      if fn.endswith(('.cc', '.h')):
+                          fp = os.path.join(root, fn)
+                          for ln, line in enumerate(open(fp), 1):
+                              if 'OutputData' in line:
+                                  print(f'{fp}:{ln}: {line.rstrip()}')
+              raise AssertionError('Hook audio OutputData tidak ditemukan! Cek log diagnostik di atas.')
+          PY
+          python3 /tmp/lipsync.py
+
       - name: Build firmware
         shell: bash
         run: |
