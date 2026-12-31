@@ -495,3 +495,736 @@ jobs:
           name: olie-firmware
           path: build/merged-binary.bin
           if-no-files-found: error
+name: Build Olie
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Perbaiki kode Olie
+        shell: bash
+        run: |
+          cat > /tmp/perbaiki.py <<'PY'
+          import re
+          def rep(f,a,b,c=1):
+              s=open(f).read(); assert a in s,(f,a); open(f,'w').write(s.replace(a,b,c))
+          def sub(f,a,b,pat):
+              s=open(f).read(); s,n=re.subn(pat,lambda m:b,s,flags=re.S); assert n==1,(f,a,n); open(f,'w').write(s)
+          e='main/pet_eyes.cc'
+          rep(e,'#include "driver/i2c.h"','#include "driver/i2c_master.h"')
+          rep(e,'#define I2C_MASTER_NUM       I2C_NUM_0\n','')
+          rep(e,'static const char *TAG = "pet_eyes";','static const char *TAG = "pet_eyes";\nstatic i2c_master_dev_handle_t oled_dev = NULL;')
+          rep(e,'i2c_master_write_to_device(I2C_MASTER_NUM, OLED_ADDR, buf, sizeof(buf), pdMS_TO_TICKS(100))','i2c_master_transmit(oled_dev, buf, sizeof(buf), 100)')
+          rep(e,'i2c_master_write_to_device(I2C_MASTER_NUM, OLED_ADDR, buf, chunk + 1, pdMS_TO_TICKS(100));','i2c_master_transmit(oled_dev, buf, chunk + 1, 100);')
+          sub(e,'init','static void ssd1306_init() {\n    const uint8_t init_cmds[]',r'static void ssd1306_init\(\) \{.*?const uint8_t init_cmds\[\]')
+          sub(e,'start','''extern "C" void start_pet_eyes(i2c_master_bus_handle_t bus) {
+              i2c_device_config_t cfg = {};
+              cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+              cfg.device_address = OLED_ADDR;
+              cfg.scl_speed_hz = I2C_MASTER_FREQ_HZ;
+              ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &cfg, &oled_dev));
+              xTaskCreate(pet_eyes_task, "pet_eyes_task", 4096, NULL, 4, NULL);
+          }''',r'extern "C" void start_pet_eyes\(void\) \{.*?\n\}')
+
+          b='main/boards/bread-compact-wifi/compact_wifi_board.cc'
+          rep(b,'#define TAG "CompactWifiBoard"','#define TAG "CompactWifiBoard"\n\nextern "C" void start_pet_eyes(i2c_master_bus_handle_t bus);')
+          rep(b,'        InitializeSsd1306Display();\n        InitializeButtons','        // Layar dipakai khusus untuk mata Olie\n        display_ = new NoDisplay();\n        start_pet_eyes(display_i2c_bus_);\n        InitializeButtons')
+          sub(b,'ssd','',r'    void InitializeSsd1306Display\(\) \{.*?(?=    void InitializeButtons)')
+          rep(b,'        static LampController lamp(LAMP_GPIO);\n','        // GPIO 18 dipakai servo, lampu contoh dimatikan\n')
+
+          m='main/main.cc'
+          rep(m,'extern "C" void start_pet_eyes(void);\n','')
+          rep(m,'    pet_wake_init();\n','')
+          rep(m,'extern "C" void pet_wake_init(void);\n','')
+          rep(m,'    start_pet_behavior();\n    start_pet_eyes();\n','')
+          rep(m,'    app.Initialize();\n','    app.Initialize();\n    start_pet_behavior();\n')
+          rep(m,'    // Jalankan fitur Olie\n','')
+
+          s=open('main/pet_sound.cc').read()
+          i=s.index('extern "C" void sfx_tap')
+          head='''#include "freertos/FreeRTOS.h"
+          #include <math.h>
+          #include <stdint.h>
+          #include <vector>
+          #include "application.h"
+          #include "board.h"
+          #include "audio/audio_codec.h"
+
+          static void play_tone(float freq_hz, int duration_ms, float volume = 0.25f) {
+              // Jangan menimpa suara AI
+              if (Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking) return;
+              auto codec = Board::GetInstance().GetAudioCodec();
+              int rate = codec->output_sample_rate();
+              int total = (rate * duration_ms) / 1000;
+
+              for (int i = 0; i < total; i += 1024) {
+                  int chunk = (total - i < 1024) ? (total - i) : 1024;
+                  std::vector<int16_t> buf(chunk);
+                  for (int j = 0; j < chunk; j++) {
+                      float t = (float)(i + j) / rate;
+                      buf[j] = (int16_t)(sinf(2.0f * (float)M_PI * freq_hz * t) * 32767.0f * volume);
+                  }
+                  codec->EnableOutput(true);
+                  codec->OutputData(buf);
+              }
+          }
+
+          '''
+          open('main/pet_sound.cc','w').write(head+s[i:])
+
+          p='main/pet_behavior.cc'
+          rep(p,'#include "nvs.h"\n','#include "nvs.h"\n#include "application.h"\n')
+          rep(p,'static int clamp_stat','''static volatile bool close_chat_requested = false;
+
+          // Mulai atau tutup percakapan XiaoZhi
+          static void start_chat(void) {
+              close_chat_requested = false;
+              auto& app = Application::GetInstance();
+              if (app.GetDeviceState() == kDeviceStateIdle) app.ToggleChatState();
+          }
+
+          static void stop_chat(void) {
+              auto& app = Application::GetInstance();
+              DeviceState s = app.GetDeviceState();
+              if (s == kDeviceStateListening) {
+                  app.ToggleChatState();
+              } else if (s == kDeviceStateSpeaking) {
+                  close_chat_requested = true;   // ditutup setelah kembali mendengar
+                  app.ToggleChatState();
+              }
+          }
+
+          static int clamp_stat''')
+          # transisi mode lewat ketuk 4x
+          rep(p,'                        sfx_enter_ai();\n                        pulse_vibrate(100, 80, 2);\n                    } else {\n                        return_to_default_mode','                        sfx_enter_ai();\n                        pulse_vibrate(100, 80, 2);\n                        start_chat();\n                    } else {\n                        return_to_default_mode')
+          rep(p,'    current_mode = MODE_IDLE_PET;\n    update_alert_state();\n','    current_mode = MODE_IDLE_PET;\n    stop_chat();\n    update_alert_state();\n')
+          rep(p,'extern "C" bool is_xiaozhi_mode_active','''extern "C" void pet_on_device_state(int state) {
+              // Percakapan baru (wake word / tombol BOOT) juga masuk mode AI
+              if (state == kDeviceStateConnecting) {
+                  close_chat_requested = false;
+                  current_mode = MODE_XIAOZHI_AI;
+                  current_eye = EYE_LISTENING;
+                  show_status_hud_until = 0;
+              }
+              set_robot_ai_speaking(state == kDeviceStateSpeaking);
+              if (state == kDeviceStateListening && close_chat_requested) {
+                  close_chat_requested = false;
+                  Application::GetInstance().ToggleChatState();
+              }
+          }
+
+          extern "C" bool is_xiaozhi_mode_active''')
+
+          a='main/application.cc'
+          rep(a,'void Application::HandleStateChangedEvent() {\n    DeviceState new_state = state_machine_.GetState();\n','void Application::HandleStateChangedEvent() {\n    DeviceState new_state = state_machine_.GetState();\n    pet_on_device_state((int)new_state);\n')
+          rep(a,'void Application::HandleStateChangedEvent() {','extern "C" void pet_on_device_state(int state);\n\nvoid Application::HandleStateChangedEvent() {')
+          c='main/CMakeLists.txt'
+          rep(c,'            "pet_wake.cc"\n','')
+          PY
+          python3 /tmp/perbaiki.py
+
+      - name: Pasang panggilan suara Olie
+        shell: bash
+        run: |
+          cat > /tmp/suara.py <<'PY'
+          def rep(f, a, b):
+              s = open(f).read(); assert a in s, (f, a); open(f, 'w').write(s.replace(a, b, 1))
+
+          p = 'main/pet_behavior.cc'
+          s = open(p).read()
+          i = s.index('static void start_chat(void) {'); j = s.index('static void stop_chat(void) {')
+          open(p, 'w').write(s[:i] + s[j:])
+          rep(p, '// Mulai atau tutup percakapan XiaoZhi', '// Tutup percakapan XiaoZhi')
+          rep(p, '                        start_chat();\n', '')
+          rep(p, 'static int clamp_stat', 'static volatile bool hadir_requested = false;\nextern "C" void pet_call_hadir(void) { hadir_requested = true; }\n\nstatic int clamp_stat')
+          rep(p, '    pulse_vibrate(90, 0, 1);\n    vTaskDelay(pdMS_TO_TICKS(700));\n', '    pulse_vibrate(90, 0, 1);\n    move_servo_smooth(LEDC_CHANNEL_1, 90, 78, 12);\n    move_servo_smooth(LEDC_CHANNEL_1, 78, 102, 12);\n    move_servo_smooth(LEDC_CHANNEL_1, 102, 90, 12);\n    vTaskDelay(pdMS_TO_TICKS(400));\n')
+          rep(p, "        bool is_touched = (gpio_get_level(TOUCH_PIN) == 1);\n", '''        bool is_touched = (gpio_get_level(TOUCH_PIN) == 1);
+
+                  if (hadir_requested) {
+                      hadir_requested = false;
+                      if (current_mode == MODE_IDLE_PET) {
+                          is_sleeping = false;
+                          last_interaction_time = now;
+                          pet_happiness = clamp_stat(pet_happiness + 5);
+                          update_alert_state();
+                          action_raise_hand_hadir();
+                      }
+                  }
+          ''')
+
+          w = 'main/audio/wake_words/custom_wake_word.cc'
+          rep(w, '#define TAG "CustomWakeWord"', '#define TAG "CustomWakeWord"\n\nextern "C" void pet_call_hadir(void);\nextern "C" bool is_xiaozhi_mode_active(void);')
+          rep(w, '    // 初始化 multinet', '''    // Dua panggilan suara Olie
+              language_ = "en";
+              commands_.clear();
+              commands_.push_back({"oh lee", "Olie", "pet"});
+              commands_.push_back({"oh lee a i", "Olie AI", "wake"});
+
+              // 初始化 multinet''')
+          rep(w, 'i < mn_result->num && running_;', 'i < mn_result->num && i < 1 && running_;')
+          rep(w, '                if (command.action == "wake") {\n', '''                if (command.action == "pet") {
+                              pet_call_hadir();
+                          } else if (command.action == "wake" && is_xiaozhi_mode_active()) {
+          ''')
+
+          # build.py selalu memilih wake word bawaan, jadi diganti di sini
+          b = 'scripts/build.py'
+          rep(b, '        user_options.extend(wake_word_options)\n', '''        wake_word_options = [
+                      "CONFIG_WAKE_WORD_DISABLED=n",
+                      "CONFIG_USE_ESP_WAKE_WORD=n",
+                      "CONFIG_USE_AFE_WAKE_WORD=n",
+                      "CONFIG_USE_CUSTOM_WAKE_WORD=y",
+                      'CONFIG_CUSTOM_WAKE_WORD="oh lee a i"',
+                      'CONFIG_CUSTOM_WAKE_WORD_DISPLAY="Olie AI"',
+                      "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=20",
+                      "CONFIG_SR_MN_CN_NONE=y",
+                      "CONFIG_SR_MN_EN_MULTINET6_QUANT=y",
+                  ]
+                  wake_word_symbols = ["CONFIG_USE_CUSTOM_WAKE_WORD"]
+                  user_options.extend(wake_word_options)
+          ''')
+          PY
+          python3 /tmp/suara.py
+
+      - name: Mata serius di mode AI
+        shell: bash
+        run: |
+          cat > /tmp/mata.py <<'PY'
+          f = 'main/pet_eyes.cc'
+          s = open(f).read()
+          i = s.index('        case EYE_LISTENING:')
+          j = s.index('        case EYE_HUNGRY:', i)
+          baru = '''        case EYE_LISTENING:
+                      // Mata serius: alis lurus, mata menyipit
+                      buf_fill_rect(buffer, 26, 14, 28, 5);
+                      buf_fill_rect(buffer, 74, 14, 28, 5);
+                      buf_fill_rect(buffer, 28, 25, 24, 14);
+                      buf_fill_rect(buffer, 76, 25, 24, 14);
+                      break;
+                  case EYE_SPEAKING: {
+                      int h = (tick % 2 == 0) ? 18 : 10;
+                      buf_fill_rect(buffer, 26, 14, 28, 5);
+                      buf_fill_rect(buffer, 74, 14, 28, 5);
+                      buf_fill_rect(buffer, 28, 32 - h / 2, 24, h);
+                      buf_fill_rect(buffer, 76, 32 - h / 2, 24, h);
+                      break;
+                  }
+          '''
+          open(f, 'w').write(s[:i] + baru + s[j:])
+          PY
+          python3 /tmp/mata.py
+
+      - name: Mata tidur kalau tidak ditanya
+        shell: bash
+        run: |
+          cat > /tmp/tidur.py <<'PY'
+          f = 'main/pet_behavior.cc'
+          s = open(f).read()
+          lama = '''            } else {
+                          set_servo_angle(LEDC_CHANNEL_0, 90);'''
+          baru = '''            } else {
+                          // Tidur kalau 10 detik tidak ditanya
+                          bool diam = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+                          current_eye = (diam && now - last_xiaozhi_activity_time > 10000) ? EYE_SLEEPY : EYE_LISTENING;
+                          set_servo_angle(LEDC_CHANNEL_0, 90);'''
+          assert lama in s
+          open(f, 'w').write(s.replace(lama, baru, 1))
+          PY
+          python3 /tmp/tidur.py
+
+      - name: Sinkron tangan interaktif, badan hanya saat intens, mata dan getaran
+        shell: bash
+        run: |
+          cat > /tmp/lipsync.py <<'PY'
+          import os, re
+
+          def soft_sub(txt, label, pat, repl):
+              txt, n = re.subn(pat, lambda m: repl, txt, flags=re.S)
+              print(f'SOFTEN {label}: {n}x')
+              return txt
+
+          # 1. Baca level suara + pisah perilaku Tangan (interaktif) vs Badan (hanya saat intens)
+          p = 'main/pet_behavior.cc'
+          s = open(p).read()
+
+          inc_anchor = '#include "nvs.h"\n'
+          assert inc_anchor in s, 'anchor nvs.h tidak ketemu'
+          s = s.replace(inc_anchor, inc_anchor + '#include <math.h>\n#include <stdint.h>\n#include <stddef.h>\n', 1)
+
+          # Batas aman global sudut servo:
+          # LEDC_CHANNEL_0 = TANGAN (GPIO 17): bebas 30-120 derajat (interaktif + Hadir penuh)
+          # LEDC_CHANNEL_1 = BADAN  (GPIO 18): dikunci halus 80-100 derajat (maks +-10 dari tengah)
+          old_set_servo = '''static void set_servo_angle(ledc_channel_t channel, int angle) {
+              ledc_set_duty(LEDC_LOW_SPEED_MODE, channel, angle_to_duty(angle));
+              ledc_update_duty(LEDC_LOW_SPEED_MODE, channel);
+          }'''
+          new_set_servo = '''static void set_servo_angle(ledc_channel_t channel, int angle) {
+              if (channel == LEDC_CHANNEL_1) {
+                  if (angle < 80) angle = 80;
+                  if (angle > 100) angle = 100;
+              } else if (channel == LEDC_CHANNEL_0) {
+                  if (angle < 30) angle = 30;
+                  if (angle > 120) angle = 120;
+              }
+              ledc_set_duty(LEDC_LOW_SPEED_MODE, channel, angle_to_duty(angle));
+              ledc_update_duty(LEDC_LOW_SPEED_MODE, channel);
+          }
+
+          static void move_both_smooth(int hand_from, int hand_to, int base_from, int base_to, int steps, int step_delay_ms) {
+              if (steps < 1) steps = 1;
+              for (int st = 1; st <= steps; st++) {
+                  int h = hand_from + ((hand_to - hand_from) * st) / steps;
+                  int b = base_from + ((base_to - base_from) * st) / steps;
+                  set_servo_angle(LEDC_CHANNEL_0, h);
+                  set_servo_angle(LEDC_CHANNEL_1, b);
+                  vTaskDelay(pdMS_TO_TICKS(step_delay_ms));
+              }
+          }'''
+          assert old_set_servo in s, 'anchor set_servo_angle tidak ketemu'
+          s = s.replace(old_set_servo, new_set_servo, 1)
+
+          old_smooth_sig = 'static void move_servo_smooth(ledc_channel_t channel, int from_angle, int to_angle, int step_delay_ms) {\n'
+          assert old_smooth_sig in s, 'anchor move_servo_smooth tidak ketemu'
+          s = s.replace(
+              old_smooth_sig,
+              old_smooth_sig + '''    if (channel == LEDC_CHANNEL_1) {
+                  if (from_angle < 80) from_angle = 80;
+                  if (from_angle > 100) from_angle = 100;
+                  if (to_angle < 80) to_angle = 80;
+                  if (to_angle > 100) to_angle = 100;
+              }
+          ''',
+              1
+          )
+
+          # Haluskan semua gerakan mode pet yang sebelumnya lompat instan (badan kalem 82-98)
+          s = soft_sub(
+              s, 'happy_wiggle',
+              r'for \(int i = 0; i < 2; i\+\+\) \{\s*set_servo_angle\(LEDC_CHANNEL_0, 70\);\s*set_servo_angle\(LEDC_CHANNEL_1, 75\);\s*vTaskDelay\(pdMS_TO_TICKS\(200\)\);\s*set_servo_angle\(LEDC_CHANNEL_0, 110\);\s*set_servo_angle\(LEDC_CHANNEL_1, 105\);\s*vTaskDelay\(pdMS_TO_TICKS\(200\)\);\s*\}',
+              '''move_both_smooth(90, 72, 90, 84, 8, 22);
+              for (int i = 0; i < 2; i++) {
+                  move_both_smooth(72, 106, 84, 96, 10, 24);
+                  move_both_smooth(106, 72, 96, 84, 10, 24);
+              }
+              move_both_smooth(72, 90, 84, 90, 8, 22);'''
+          )
+          s = soft_sub(
+              s, 'clean',
+              r'for \(int i = 0; i < 4; i\+\+\) \{\s*set_servo_angle\(LEDC_CHANNEL_0, 62\);\s*set_servo_angle\(LEDC_CHANNEL_1, 68\);\s*pulse_vibrate\(60, 60, 1\);\s*vTaskDelay\(pdMS_TO_TICKS\(80\)\);\s*set_servo_angle\(LEDC_CHANNEL_0, 104\);\s*set_servo_angle\(LEDC_CHANNEL_1, 112\);\s*pulse_vibrate\(60, 60, 1\);\s*vTaskDelay\(pdMS_TO_TICKS\(80\)\);\s*\}',
+              '''move_both_smooth(90, 68, 90, 82, 8, 22);
+              for (int i = 0; i < 3; i++) {
+                  pulse_vibrate(45, 0, 1);
+                  move_both_smooth(68, 104, 82, 98, 12, 22);
+                  pulse_vibrate(45, 0, 1);
+                  move_both_smooth(104, 68, 98, 82, 12, 22);
+              }
+              move_both_smooth(68, 90, 82, 90, 8, 22);'''
+          )
+          s = soft_sub(
+              s, 'play',
+              r'for \(int i = 0; i < 3; i\+\+\) \{\s*set_servo_angle\(LEDC_CHANNEL_0, 44\);\s*set_servo_angle\(LEDC_CHANNEL_1, 66\);\s*pulse_vibrate\(60, 0, 1\);\s*vTaskDelay\(pdMS_TO_TICKS\(180\)\);\s*set_servo_angle\(LEDC_CHANNEL_0, 128\);\s*set_servo_angle\(LEDC_CHANNEL_1, 114\);\s*vTaskDelay\(pdMS_TO_TICKS\(180\)\);\s*\}',
+              '''move_both_smooth(90, 56, 90, 82, 10, 22);
+              for (int i = 0; i < 3; i++) {
+                  pulse_vibrate(45, 0, 1);
+                  move_both_smooth(56, 110, 82, 98, 14, 22);
+                  move_both_smooth(110, 56, 98, 82, 14, 22);
+              }
+              move_both_smooth(56, 90, 82, 90, 10, 22);'''
+          )
+          s = soft_sub(
+              s, 'angry',
+              r'for \(int i = 0; i < 4; i\+\+\) \{\s*set_servo_angle\(LEDC_CHANNEL_0, 40\);\s*set_servo_angle\(LEDC_CHANNEL_1, 60\);\s*vTaskDelay\(pdMS_TO_TICKS\(220\)\);\s*set_servo_angle\(LEDC_CHANNEL_0, 140\);\s*set_servo_angle\(LEDC_CHANNEL_1, 120\);\s*vTaskDelay\(pdMS_TO_TICKS\(220\)\);\s*\}',
+              '''move_both_smooth(90, 54, 90, 82, 8, 20);
+              for (int i = 0; i < 3; i++) {
+                  move_both_smooth(54, 114, 82, 98, 10, 20);
+                  move_both_smooth(114, 54, 98, 82, 10, 20);
+              }
+              move_both_smooth(54, 90, 82, 90, 8, 20);'''
+          )
+          s = s.replace('(i % 2 == 0) ? 84 : 96', '(i % 2 == 0) ? 87 : 93')
+
+          var_anchor = 'static volatile int64_t last_xiaozhi_activity_time = 0;\n'
+          assert var_anchor in s, 'anchor last_xiaozhi_activity_time tidak ketemu'
+          audio_funcs = '''
+          static volatile int ai_voice_level = 0;       // 0 - 100
+          static volatile uint32_t last_audio_ms = 0;
+
+          static void set_vibrate_level(int percent) {
+              if (percent < 0) percent = 0;
+              if (percent > 100) percent = 100;
+              uint32_t duty = (uint32_t)((percent * 8191) / 100);
+              ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2, duty);
+              ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2);
+          }
+
+          extern "C" void pet_on_audio_samples(const int16_t *samples, size_t count) {
+              if (samples == NULL || count == 0) return;
+              if (current_mode != MODE_XIAOZHI_AI || !is_ai_speaking) return;
+              int64_t sum = 0;
+              size_t n = 0;
+              for (size_t i = 0; i < count; i += 4) {
+                  int32_t v = samples[i];
+                  sum += (v < 0) ? -v : v;
+                  n++;
+              }
+              if (n == 0) return;
+              int avg = (int)(sum / (int64_t)n);
+              // Pembagi sensitivitas volume: kecilkan (mis. 4500) jika kurang responsif, naikkan (mis. 7000) jika terlalu sensitif
+              int lvl = (avg * 100) / 5500;
+              if (lvl > 100) lvl = 100;
+              ai_voice_level = lvl;
+              last_audio_ms = (uint32_t)(esp_timer_get_time() / 1000);
+          }
+
+          extern "C" int get_ai_voice_level(void) {
+              if (current_mode != MODE_XIAOZHI_AI || !is_ai_speaking) return 0;
+              uint32_t now_u32 = (uint32_t)(esp_timer_get_time() / 1000);
+              if ((uint32_t)(now_u32 - last_audio_ms) > 150) return 0;
+              return ai_voice_level;
+          }
+          '''
+          s = s.replace(var_anchor, var_anchor + audio_funcs, 1)
+
+          # Pindahkan VIBRATE_PIN ke PWM LEDC_TIMER_1 / LEDC_CHANNEL_2 (250 Hz, 13-bit)
+          init_old = '    gpio_set_direction(VIBRATE_PIN, GPIO_MODE_OUTPUT);\n    gpio_set_level(VIBRATE_PIN, 0);'
+          assert init_old in s, 'anchor init VIBRATE_PIN tidak ketemu'
+          s = s.replace(init_old, '    // VIBRATE_PIN dikendalikan PWM LEDC_CHANNEL_2', 1)
+
+          base_cfg_anchor = '    ledc_channel_config(&servo_base_cfg);\n'
+          assert base_cfg_anchor in s, 'anchor servo_base_cfg tidak ketemu'
+          vib_ledc_init = '''
+              ledc_timer_config_t vib_timer = {
+                  .speed_mode       = LEDC_LOW_SPEED_MODE,
+                  .duty_resolution  = LEDC_TIMER_13_BIT,
+                  .timer_num        = LEDC_TIMER_1,
+                  .freq_hz          = 250,
+                  .clk_cfg          = LEDC_AUTO_CLK
+              };
+              ledc_timer_config(&vib_timer);
+
+              ledc_channel_config_t vib_cfg = {
+                  .gpio_num       = VIBRATE_PIN,
+                  .speed_mode     = LEDC_LOW_SPEED_MODE,
+                  .channel        = LEDC_CHANNEL_2,
+                  .timer_sel      = LEDC_TIMER_1,
+                  .duty           = 0,
+                  .hpoint         = 0
+              };
+              ledc_channel_config(&vib_cfg);
+          '''
+          s = s.replace(base_cfg_anchor, base_cfg_anchor + vib_ledc_init, 1)
+
+          # Alihkan getar lama ke PWM lembut (70%) agar bodi tidak bergetar kasar
+          s = s.replace('gpio_set_level(VIBRATE_PIN, 1)', 'set_vibrate_level(70)')
+          s = s.replace('gpio_set_level(VIBRATE_PIN, 0)', 'set_vibrate_level(0)')
+          assert 'gpio_set_level(VIBRATE_PIN' not in s, 'sisa gpio_set_level VIBRATE_PIN'
+
+          ret_anchor = '    current_mode = MODE_IDLE_PET;\n    stop_chat();\n'
+          assert ret_anchor in s, 'anchor return_to_default_mode tidak ketemu'
+          s = s.replace(
+              ret_anchor,
+              ret_anchor + '    set_vibrate_level(0);\n    ai_voice_level = 0;\n    last_audio_ms = 0;\n',
+              1
+          )
+
+          spk_anchor = '    is_ai_speaking = speaking;\n'
+          assert spk_anchor in s, 'anchor set_robot_ai_speaking tidak ketemu'
+          s = s.replace(
+              spk_anchor,
+              spk_anchor + '    if (!speaking) { ai_voice_level = 0; last_audio_ms = 0; }\n',
+              1
+          )
+
+          step_anchor = '    int talk_step = 0;\n'
+          assert step_anchor in s, 'anchor talk_step tidak ketemu'
+          s = s.replace(step_anchor, '''    float hand_voice = 0.0f;
+              float hand_accent = 0.0f;
+              float hand_phase = 0.0f;
+              float intense_env = 0.0f;
+              float body_phase = 0.0f;
+              int intense_ms = 0;
+              bool body_intense_active = false;
+              int cur_hand = 90;
+              int cur_base = 90;
+              int cur_vib = 0;
+              int vib_strength = 0;
+              int prev_raw_voice = 0;
+              int64_t vib_until_ms = 0;
+              int64_t vib_cooldown_until = 0;
+          ''', 1)
+
+          idle_anchor = '        if (current_mode == MODE_IDLE_PET) {\n            // Sistem penurunan / pemulihan statistik pet\n'
+          assert idle_anchor in s, 'anchor MODE_IDLE_PET tidak ketemu'
+          s = s.replace(
+              idle_anchor,
+              idle_anchor + '            hand_voice = 0.0f; hand_accent = 0.0f; hand_phase = 0.0f;\n'
+                          + '            intense_env = 0.0f; body_phase = 0.0f; intense_ms = 0; body_intense_active = false;\n'
+                          + '            cur_hand = 90; cur_base = 90; prev_raw_voice = 0;\n'
+                          + '            vib_until_ms = 0; vib_cooldown_until = 0; vib_strength = 0;\n'
+                          + '            if (cur_vib != 0) { cur_vib = 0; set_vibrate_level(0); }\n',
+              1
+          )
+
+          i = s.index('if (is_ai_speaking) {')
+          j = s.index('} else {', i)
+          k_pos = s.index('set_servo_angle(LEDC_CHANNEL_1, 90);', j)
+          k_end = s.index('}', k_pos) + 1
+
+          new_ai_block = '''if (is_ai_speaking) {
+                          last_xiaozhi_activity_time = now;
+                          int raw_lvl = get_ai_voice_level();
+                          if (raw_lvl < 12) raw_lvl = 0; // noise gate saat jeda napas
+
+                          // 1. TANGAN (GPIO 17 / LEDC_CHANNEL_0): INTERAKTIF & EKSPRESIF mengikuti bicara
+                          hand_voice = hand_voice * 0.45f + (float)raw_lvl * 0.55f;
+                          int hand_rise = raw_lvl - prev_raw_voice;
+                          if (hand_rise >= 14 && raw_lvl >= 24) {
+                              hand_accent = 10.0f + (float)(hand_rise / 4);
+                              if (hand_accent > 18.0f) hand_accent = 18.0f;
+                          } else {
+                              hand_accent *= 0.65f;
+                              if (hand_accent < 1.0f) hand_accent = 0.0f;
+                          }
+
+                          int target_hand = 90;
+                          if (hand_voice > 4.0f || hand_accent > 1.0f) {
+                              int lift = (int)(hand_voice * 0.42f + hand_accent * 0.65f);
+                              int wave = (int)(sinf(hand_phase) * (8.0f + hand_voice * 0.22f));
+                              target_hand = 90 - lift + wave;
+                              if (target_hand < 38) target_hand = 38;
+                              if (target_hand > 115) target_hand = 115;
+                              hand_phase += 0.34f + (hand_voice * 0.0045f);
+                          } else {
+                              hand_phase = 0.0f;
+                          }
+
+                          // 2. BADAN (GPIO 18 / LEDC_CHANNEL_1): DIAM di 90 saat bicara biasa,
+                          //    HANYA bergerak halus +-8 derajat saat bicara benar-benar INTENS >= 0,48 detik
+                          intense_env = intense_env * 0.85f + (float)raw_lvl * 0.15f;
+                          if (intense_env >= 62.0f && raw_lvl >= 50) {
+                              if (intense_ms < 2000) intense_ms += 40;
+                          } else if (intense_env < 48.0f || raw_lvl == 0) {
+                              if (intense_ms >= 80) intense_ms -= 80;
+                              else intense_ms = 0;
+                          }
+
+                          if (!body_intense_active && intense_ms >= 480) {
+                              body_intense_active = true;
+                          } else if (body_intense_active && (intense_env < 48.0f || intense_ms == 0)) {
+                              body_intense_active = false;
+                          }
+
+                          int target_base = 90;
+                          if (body_intense_active) {
+                              float ratio = (intense_env - 48.0f) / 40.0f;
+                              if (ratio < 0.35f) ratio = 0.35f;
+                              if (ratio > 1.0f) ratio = 1.0f;
+                              int amp_base = (int)(8.0f * ratio);
+                              if (amp_base < 3) amp_base = 3;
+                              if (amp_base > 8) amp_base = 8;
+                              target_base = 90 + (int)(sinf(body_phase) * amp_base);
+                              body_phase += 0.14f;
+                          } else {
+                              body_phase = 0.0f;
+                              target_base = 90;
+                          }
+
+                          // Slew-rate limit: tangan lincah (6 deg/40ms), badan sangat kalem (1 deg/40ms)
+                          int next_hand = cur_hand;
+                          if (target_hand > cur_hand + 6) next_hand = cur_hand + 6;
+                          else if (target_hand < cur_hand - 6) next_hand = cur_hand - 6;
+                          else next_hand = target_hand;
+
+                          int next_base = cur_base;
+                          if (target_base > cur_base + 1) next_base = cur_base + 1;
+                          else if (target_base < cur_base - 1) next_base = cur_base - 1;
+                          else next_base = target_base;
+
+                          if (next_hand != cur_hand) {
+                              cur_hand = next_hand;
+                              set_servo_angle(LEDC_CHANNEL_0, cur_hand);
+                          }
+                          if (next_base != cur_base) {
+                              cur_base = next_base;
+                              set_servo_angle(LEDC_CHANNEL_1, cur_base);
+                          }
+
+                          // 3. GETARAN (GPIO 21 / LEDC_CHANNEL_2): ketukan halus 40ms di puncak suku kata (45% - 72%)
+                          if (raw_lvl == 0) {
+                              vib_until_ms = 0;
+                          } else {
+                              if (((hand_rise >= 18 && raw_lvl >= 35) || raw_lvl >= 75) && now >= vib_cooldown_until) {
+                                  vib_strength = 45 + ((raw_lvl - 35) * 27) / 65;
+                                  if (vib_strength < 45) vib_strength = 45;
+                                  if (vib_strength > 72) vib_strength = 72;
+                                  vib_until_ms = now + 40;
+                                  vib_cooldown_until = now + 260;
+                              }
+                          }
+                          prev_raw_voice = raw_lvl;
+                          int target_vib = (now < vib_until_ms && raw_lvl > 0) ? vib_strength : 0;
+                          if (target_vib != cur_vib) {
+                              cur_vib = target_vib;
+                              set_vibrate_level(cur_vib);
+                          }
+
+                          vTaskDelay(pdMS_TO_TICKS(40));
+                          continue;
+                      } else {
+                          // Tidur kalau 10 detik tidak ditanya
+                          bool diam = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+                          current_eye = (diam && now - last_xiaozhi_activity_time > 10000) ? EYE_SLEEPY : EYE_LISTENING;
+                          hand_voice = 0.0f;
+                          hand_accent = 0.0f;
+                          hand_phase = 0.0f;
+                          intense_env = 0.0f;
+                          body_phase = 0.0f;
+                          intense_ms = 0;
+                          body_intense_active = false;
+                          prev_raw_voice = 0;
+                          vib_until_ms = 0;
+                          vib_cooldown_until = 0;
+                          vib_strength = 0;
+                          if (cur_vib != 0) {
+                              cur_vib = 0;
+                              set_vibrate_level(0);
+                          }
+                          if (cur_hand != 90) {
+                              int d = 90 - cur_hand;
+                              cur_hand = (d >= -3 && d <= 3) ? 90 : (cur_hand + ((d > 0) ? 3 : -3));
+                              set_servo_angle(LEDC_CHANNEL_0, cur_hand);
+                          }
+                          if (cur_base != 90) {
+                              int d = 90 - cur_base;
+                              cur_base = (d >= -1 && d <= 1) ? 90 : (cur_base + ((d > 0) ? 1 : -1));
+                              set_servo_angle(LEDC_CHANNEL_1, cur_base);
+                          }
+                      }'''
+          s = s[:i] + new_ai_block + s[k_end:]
+          open(p, 'w').write(s)
+
+          # 2. Sinkron tinggi mata EYE_SPEAKING di pet_eyes.cc
+          e = 'main/pet_eyes.cc'
+          se = open(e).read()
+          assert 'extern "C" int get_robot_eye_state(void);' in se, 'anchor pet_eyes tidak ketemu'
+          se = se.replace(
+              'extern "C" int get_robot_eye_state(void);',
+              'extern "C" int get_robot_eye_state(void);\nextern "C" int get_ai_voice_level(void);',
+              1
+          )
+          old_h = 'int h = (tick % 2 == 0) ? 18 : 10;'
+          assert old_h in se, 'baris EYE_SPEAKING tidak ketemu'
+          se = se.replace(
+              old_h,
+              'int h = 8 + (get_ai_voice_level() * 14) / 100;\n            if (h > 22) h = 22;',
+              1
+          )
+          open(e, 'w').write(se)
+
+          # 3. Pasang penyadap volume audio otomatis (4 lokasi fallback)
+          def add_decl(txt):
+              decl = '#ifdef __cplusplus\n#include <stddef.h>\n#include <stdint.h>\nextern "C" void pet_on_audio_samples(const int16_t *samples, size_t count);\n#endif\n'
+              lines = txt.splitlines(keepends=True)
+              in_comment = False
+              for idx, line in enumerate(lines):
+                  st = line.strip()
+                  if '/*' in st and '*/' not in st:
+                      in_comment = True
+                  if in_comment:
+                      if '*/' in st:
+                          in_comment = False
+                      continue
+                  if st.startswith('#include'):
+                      lines.insert(idx + 1, decl)
+                      return ''.join(lines)
+              return decl + txt
+
+          pat_out = re.compile(
+              r'((?:^|\n)[ \t]*(?:virtual[ \t]+)?(?:void|int|bool|size_t|esp_err_t)[ \t]+'
+              r'(?:[\w:]+::)?OutputData[ \t]*\([ \t]*(?:const[ \t]+)?std::vector<int16_t>[ \t]*&?[ \t]*(\w+)[ \t]*\)'
+              r'[ \t]*(?:const[ \t]*)?(?:override[ \t]*)?(?:noexcept[ \t]*)?\s*\{)'
+          )
+          pat_write = re.compile(
+              r'((?:^|\n)[ \t]*(?:int|void|size_t|esp_err_t)[ \t]+NoAudioCodec::Write[ \t]*\('
+              r'[ \t]*const[ \t]+int16_t[ \t]*\*[ \t]*(\w+)[ \t]*,[ \t]*(?:int|size_t)[ \t]+(\w+)[ \t]*\)\s*\{)'
+          )
+          pat_call = re.compile(
+              r'(?m)^([ \t]+)((?:[\w.>-]*->)?OutputData[ \t]*\([ \t]*([\w.>-]+)[ \t]*\)[ \t]*;)'
+          )
+
+          hooked = False
+          for af in ['main/audio/audio_codec.cc', 'main/audio/audio_codec.h', 'main/audio/codecs/no_audio_codec.cc']:
+              if not os.path.exists(af):
+                  continue
+              txt = open(af).read()
+              m = pat_out.search(txt)
+              if m:
+                  param = m.group(2)
+                  inj = f'{m.group(1)}\n    pet_on_audio_samples({param}.data(), {param}.size());'
+                  txt = txt[:m.start()] + inj + txt[m.end():]
+                  open(af, 'w').write(add_decl(txt))
+                  print('HOOK OutputData berhasil di', af)
+                  hooked = True
+                  break
+              if af.endswith('no_audio_codec.cc'):
+                  mw = pat_write.search(txt)
+                  if mw:
+                      pd, ps = mw.group(2), mw.group(3)
+                      inj = f'{mw.group(1)}\n    if ({pd} != nullptr && {ps} > 0) pet_on_audio_samples({pd}, (size_t){ps});'
+                      txt = txt[:mw.start()] + inj + txt[mw.end():]
+                      open(af, 'w').write(add_decl(txt))
+                      print('HOOK NoAudioCodec::Write berhasil di', af)
+                      hooked = True
+                      break
+
+          if not hooked and os.path.exists('main/audio/audio_service.cc'):
+              af = 'main/audio/audio_service.cc'
+              txt = open(af).read()
+              mc = pat_call.search(txt)
+              if mc:
+                  ind, call, arg = mc.group(1), mc.group(2), mc.group(3)
+                  inj = f'{ind}{{ pet_on_audio_samples({arg}.data(), {arg}.size()); {call} }}'
+                  txt = txt[:mc.start()] + inj + txt[mc.end():]
+                  open(af, 'w').write(add_decl(txt))
+                  print('HOOK call OutputData berhasil di', af)
+                  hooked = True
+
+          if not hooked:
+              print('=== DIAGNOSTIK OutputData di main/audio ===')
+              for root, _, files in os.walk('main/audio'):
+                  for fn in files:
+                      if fn.endswith(('.cc', '.h')):
+                          fp = os.path.join(root, fn)
+                          for ln, line in enumerate(open(fp), 1):
+                              if 'OutputData' in line:
+                                  print(f'{fp}:{ln}: {line.rstrip()}')
+              raise AssertionError('Hook audio OutputData tidak ditemukan! Cek log diagnostik di atas.')
+          PY
+          python3 /tmp/lipsync.py
+
+      - name: Build firmware
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py bread-compact-wifi --name bread-compact-wifi-128x64
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: olie-firmware
+          path: build/merged-binary.bin
+          if-no-files-found: error
