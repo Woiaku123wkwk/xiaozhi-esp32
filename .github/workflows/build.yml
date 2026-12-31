@@ -231,6 +231,24 @@ jobs:
           PY
           python3 /tmp/mata.py
 
+      - name: Mata tidur kalau tidak ditanya
+        shell: bash
+        run: |
+          cat > /tmp/tidur.py <<'PY'
+          f = 'main/pet_behavior.cc'
+          s = open(f).read()
+          lama = '''            } else {
+                          set_servo_angle(LEDC_CHANNEL_0, 90);'''
+          baru = '''            } else {
+                          // Tidur kalau 10 detik tidak ditanya
+                          bool diam = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+                          current_eye = (diam && now - last_xiaozhi_activity_time > 10000) ? EYE_SLEEPY : EYE_LISTENING;
+                          set_servo_angle(LEDC_CHANNEL_0, 90);'''
+          assert lama in s
+          open(f, 'w').write(s.replace(lama, baru, 1))
+          PY
+          python3 /tmp/tidur.py
+
       - name: Build firmware
         shell: bash
         run: |
